@@ -2466,7 +2466,8 @@ const STRETCHES = {
 };
 
 /**
- * Parses time input ("1:00" -> 60, "2:30" -> 150, "90" -> 90, 20 -> 20).
+ * Parses time input. Digits alone read like a microwave: the last two are seconds, the rest minutes
+ * ("5222" -> 52:22, "130" -> 1:30, "90" -> 90 sec). "1:00" -> 60, and a number is plain seconds.
  * Returns null for empty, null/undefined, negative, NaN, or malformed values.
  */
 function parseTimeInput(raw) {
@@ -2487,12 +2488,20 @@ function parseTimeInput(raw) {
     if (!match) return null;
     const mins = Number(match[1]);
     const secs = Number(match[2]);
-    if (secs >= 60) return null;
     return mins * 60 + secs;
   }
 
   if (!/^\d+$/.test(s)) return null;
-  return Number(s);
+  const n = Number(s);
+  return Math.floor(n / 100) * 60 + (n % 100);
+}
+
+/** Text shown while typing a time: digits fill in from the right as m:ss (4 -> 0:04, 5222 -> 52:22). */
+function formatTimeTyping(raw) {
+  const typed = String(raw ?? '').replace(/\D/g, '');
+  if (!typed) return '';
+  const digits = typed.replace(/^0+/, '').padStart(3, '0');
+  return `${digits.slice(0, -2)}:${digits.slice(-2)}`;
 }
 
 /**
@@ -3002,6 +3011,7 @@ const KEYS = {
   SETTINGS: 'wh_settings_v2',
   SESSIONS: 'wh_sessions_v2',
   DRAFT: 'wh_draft_v2',
+  REST: 'wh_rest_v1', // running rest, so it survives the page being closed by the phone
   ROUTINES: 'wh_routines_v2', // legacy per-day overrides, migrated into PLANS
   PLANS: 'wh_plans_v1',
   DELETED_SESSIONS: 'wh_deleted_sessions_v1'
@@ -3211,6 +3221,18 @@ function createStore(storageBackend = globalThis.localStorage) {
 
   function clearDraft() {
     storageBackend?.removeItem(KEYS.DRAFT);
+  }
+
+  function getRest() {
+    const saved = readJson(storageBackend, KEYS.REST, null);
+    return Number(saved?.endAt) > 0 && Number(saved?.totalMs) > 0
+      ? { endAt: Number(saved.endAt), totalMs: Number(saved.totalMs) }
+      : null;
+  }
+
+  function saveRest(rest) {
+    if (rest) writeJson(storageBackend, KEYS.REST, rest);
+    else storageBackend?.removeItem(KEYS.REST);
   }
 
   /** Legacy (v2) per-day customizations: { A: { added: [exercise], removed: [builtInId] }, ... }. */
@@ -3449,6 +3471,8 @@ function createStore(storageBackend = globalThis.localStorage) {
     getDraft,
     saveDraft,
     clearDraft,
+    getRest,
+    saveRest,
     getPlans,
     savePlans,
     getPlansSyncMeta,
@@ -3708,6 +3732,7 @@ const REST_END_FREQS = {
 function createAudioEngine(getBeepEnabled = () => true) {
   let ctx = null;
   let wakeLock = null;
+  let restPlan = null; // rest-end sounds already queued on the audio clock: { end, out, hold }
 
   /** Lazily create or resume the AudioContext; safe no-op outside browsers. */
   function ensure() {
@@ -3727,7 +3752,7 @@ function createAudioEngine(getBeepEnabled = () => true) {
   }
 
   /** Play a single enveloped tone at an optional delay in seconds. */
-  function playTone(freq, durSec, type = 'sine', gainVal = 0.22, delaySec = 0) {
+  function playTone(freq, durSec, type = 'sine', gainVal = 0.22, delaySec = 0, out = null) {
     if (!getBeepEnabled()) return;
     const ac = ensure();
     if (!ac) return;
@@ -3746,7 +3771,7 @@ function createAudioEngine(getBeepEnabled = () => true) {
       gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
 
       osc.connect(gain);
-      gain.connect(ac.destination);
+      gain.connect(out || ac.destination);
 
       osc.start(t0);
       osc.stop(t0 + dur + 0.01);
@@ -3783,11 +3808,68 @@ function createAudioEngine(getBeepEnabled = () => true) {
     playTone(freq, 0.095, 'sine', 0.22, 0);
   }
 
-  /** Rising subtle tones for final 5..1s of rest. */
-  function restEndTick(sec) {
-    const freq = REST_END_FREQS[sec];
-    if (!freq) return;
-    playTone(freq, 0.085, 'sine', 0.16, 0);
+  /** Drops the queued rest sounds and lets the page sleep again. */
+  function cancelRest() {
+    if (!restPlan) return;
+    try {
+      restPlan.hold.stop();
+      restPlan.out.disconnect();
+    } catch {
+      // Already stopped.
+    }
+    restPlan = null;
+  }
+
+  /**
+   * Queues the final 5..1s ticks and the end chime on the audio clock, so they do not depend on page
+   * timers, which phones slow down or stop while another app is in front. An inaudible 30Hz tone runs
+   * until the end because browsers put pages without sound to sleep first; it stops with the rest.
+   * Call it often: it only re-queues when the audio clock no longer matches the time left.
+   */
+  function syncRest(remSec) {
+    if (!getBeepEnabled()) {
+      cancelRest();
+      return;
+    }
+    if (!ctx) return;
+    if (ctx.state !== 'running') {
+      ensure();
+      return;
+    }
+    const end = ctx.currentTime + remSec;
+    if (restPlan && Math.abs(restPlan.end - end) < 0.4) return;
+    cancelRest();
+    try {
+      const out = ctx.createGain();
+      out.connect(ctx.destination);
+      const hold = ctx.createOscillator();
+      const holdGain = ctx.createGain();
+      hold.frequency.value = 30;
+      holdGain.gain.value = 0.003;
+      hold.connect(holdGain);
+      holdGain.connect(out);
+      hold.start();
+      hold.stop(end + 0.6);
+      restPlan = { end, out, hold };
+      for (let sec = 5; sec >= 1; sec--) {
+        if (remSec >= sec) playTone(REST_END_FREQS[sec], 0.085, 'sine', 0.16, remSec - sec, out);
+      }
+      finish(remSec, out);
+    } catch {
+      cancelRest();
+    }
+  }
+
+  /** Rest is over: keep the queued chime if it is due now, otherwise (the clock was paused) play it late. */
+  function finishRest() {
+    if (!ctx) return; // reopened after the end: no sound until a tap, and by then it is old news
+    const onTime = restPlan && ctx?.state === 'running' && restPlan.end - ctx.currentTime < 0.4;
+    if (onTime) {
+      restPlan = null;
+      return;
+    }
+    cancelRest();
+    finish();
   }
 
   /** Pause-rep segment end: a different pitch per segment (톡 high / 삐 mid / 띡 low). */
@@ -3798,10 +3880,10 @@ function createAudioEngine(getBeepEnabled = () => true) {
   }
 
   /** Completion 3-note chime (1046.5 -> 1318.5 -> 1568.0Hz). */
-  function finish() {
-    playTone(1046.5, 0.12, 'sine', 0.22, 0);
-    playTone(1318.5, 0.12, 'sine', 0.22, 0.11);
-    playTone(1568.0, 0.26, 'sine', 0.24, 0.22);
+  function finish(delaySec = 0, out = null) {
+    playTone(1046.5, 0.12, 'sine', 0.22, delaySec, out);
+    playTone(1318.5, 0.12, 'sine', 0.22, delaySec + 0.11, out);
+    playTone(1568.0, 0.26, 'sine', 0.24, delaySec + 0.22, out);
   }
 
   /** Sound preview sequence: prepTick + prepTick (0.24s) + go (0.48s). */
@@ -3842,7 +3924,9 @@ function createAudioEngine(getBeepEnabled = () => true) {
     switchSide,
     intervalTick,
     endTick,
-    restEndTick,
+    syncRest,
+    cancelRest,
+    finishRest,
     pauseSegEnd,
     finish,
     testPreview,
@@ -3986,13 +4070,15 @@ function createMainTimer({ nowFn = () => performance.now(), sfx, onUpdate = () =
 
 /**
  * Create the set-rest timer. Silent during normal rest except final 5..1s ticks and finish.
+ * Runs on wall-clock time so it stays right while the phone sleeps and can be resumed after a reload:
+ * onEndChange gets { endAt, totalMs } to remember, or null when there is no rest.
+ * onFinish gets how late (ms) the end was noticed.
  */
-function createRestTimer({ nowFn = () => performance.now(), sfx, onUpdate = () => {} } = {}) {
+function createRestTimer({ nowFn = () => Date.now(), sfx, onUpdate = () => {}, onEndChange = () => {}, onFinish = () => {} } = {}) {
   let running = false;
   let remMs = 0;
   let totalMs = 0;
   let endMs = 0;
-  let lastSec = 0;
 
   function getState() {
     return {
@@ -4008,6 +4094,8 @@ function createRestTimer({ nowFn = () => performance.now(), sfx, onUpdate = () =
     running = false;
     remMs = 0;
     endMs = 0;
+    sfx?.cancelRest?.();
+    onEndChange(null);
     onUpdate(getState());
   }
 
@@ -4017,55 +4105,47 @@ function createRestTimer({ nowFn = () => performance.now(), sfx, onUpdate = () =
       skip();
       return;
     }
-    const now = nowFn();
-    running = true;
-    totalMs = restSec * 1000;
-    endMs = now + totalMs;
-    remMs = totalMs;
-    lastSec = restSec + 1;
+    resume({ endAt: nowFn() + restSec * 1000, totalMs: restSec * 1000 });
+  }
 
-    if (restSec <= 5) {
-      sfx?.restEndTick?.(restSec);
-      lastSec = restSec;
-    }
-    onUpdate(getState());
+  /** Continue a rest that ends at endAt (also one saved before the page was closed). */
+  function resume(saved) {
+    running = true;
+    endMs = saved.endAt;
+    totalMs = saved.totalMs;
+    onEndChange({ endAt: endMs, totalMs });
+    tick();
   }
 
   /** Advance rest timer state based on current timestamp. */
   function tick() {
     if (!running) return;
-    remMs = Math.max(0, endMs - nowFn());
-    const remSec = Math.ceil(remMs / 1000);
+    const now = nowFn();
+    remMs = Math.max(0, endMs - now);
 
     if (remMs <= 0) {
       running = false;
-      remMs = 0;
-      sfx?.finish?.();
+      sfx?.finishRest?.();
+      onEndChange(null);
       onUpdate(getState());
+      onFinish(now - endMs);
       return;
     }
 
-    if (remSec < lastSec) {
-      lastSec = remSec;
-      if (remSec >= 1 && remSec <= 5) {
-        sfx?.restEndTick?.(remSec);
-      }
-    }
+    sfx?.syncRest?.(remMs / 1000);
     onUpdate(getState());
   }
 
   /** Shift remaining rest time by deltaSec while running. */
   function adjust(deltaSec) {
     if (!running) return;
-    const now = nowFn();
     endMs += deltaSec * 1000;
-    remMs = Math.max(0, endMs - now);
-    totalMs = Math.max(totalMs, endMs - now);
-    lastSec = Math.ceil(remMs / 1000);
+    totalMs = Math.max(totalMs, endMs - nowFn());
+    onEndChange({ endAt: endMs, totalMs });
     tick();
   }
 
-  return { start, adjust, skip, tick, getState };
+  return { start, resume, adjust, skip, tick, getState };
 }
 
 /**
@@ -4947,9 +5027,9 @@ function buildKnownExerciseSelectHtml(targetId, known) {
 function getSetTableColumns(type) {
   switch (type) {
     case 'weight_time':
-      return ['세트', '이전 / 전전', 'KG', '초', '✓'];
+      return ['세트', '이전 / 전전', 'KG', '분:초', '✓'];
     case 'time_only':
-      return ['세트', '이전 / 전전', '시간(초)', '✓'];
+      return ['세트', '이전 / 전전', '분:초', '✓'];
     case 'speed_time':
       return ['세트', '이전 / 전전', 'KM/H', '분:초', '✓'];
     case 'weight_reps':
@@ -5087,14 +5167,14 @@ function formatNumInputVal(val) {
 
 function formatRestBadge(restSec) {
   const sec = Number(restSec) || 0;
-  return sec > 0 ? `⏱ ${formatTime(sec)}` : '⏱ 없음';
+  return sec > 0 ? `⏱ ${formatSpeedTime(sec)}` : '⏱ 없음';
 }
 
 function buildTypeOptionsHtml(selected) {
   return [
     ['weight_reps', '무게 × 횟수 (KG / 회)'],
-    ['weight_time', '무게 × 시간 (KG / 초)'],
-    ['time_only', '시간만 (초)'],
+    ['weight_time', '무게 × 시간 (KG / 분:초)'],
+    ['time_only', '시간만 (분:초)'],
     ['speed_time', '속도 × 시간 (KM/H / 분:초)']
   ]
     .map(([val, label]) => `<option value="${val}"${selected === val ? ' selected' : ''}>${label}</option>`)
@@ -5239,6 +5319,10 @@ function mountWorkoutApp(doc = globalThis.document, deps = {}) {
     onUpdate: (state) => {
       renderRestBar(state);
       syncWakeLock();
+    },
+    onEndChange: (rest) => store.saveRest(rest),
+    onFinish: (lateMs) => {
+      if (lateMs >= 3000) showToast(`휴식이 ${formatSpeedTime(lateMs / 1000)} 전에 끝났습니다.`);
     }
   });
 
@@ -5361,9 +5445,9 @@ function mountWorkoutApp(doc = globalThis.document, deps = {}) {
           ? ''
           : `<input type="number" step="any" min="0" inputmode="decimal" class="set-inp inp-v1" data-field="v1" value="${escapeHtml(formatNumInputVal(s.v1))}" aria-label="${escapeHtml(cols[2])}" />`;
         const v2Cell =
-          ex.type === 'speed_time'
-            ? `<input type="text" inputmode="numeric" class="set-inp inp-v2 inp-speed-time" data-field="v2" value="${escapeHtml(formatSpeedTime(s.v2))}" aria-label="분:초" />`
-            : `<input type="number" step="1" min="0" inputmode="numeric" class="set-inp inp-v2" data-field="v2" value="${escapeHtml(formatNumInputVal(s.v2))}" aria-label="${escapeHtml(isTimeOnly ? cols[2] : cols[3])}" />`;
+          ex.type !== 'weight_reps'
+            ? `<input type="text" inputmode="numeric" class="set-inp inp-v2 inp-speed-time inp-time" data-field="v2" value="${escapeHtml(formatSpeedTime(s.v2))}" aria-label="분:초" />`
+            : `<input type="number" step="1" min="0" inputmode="numeric" class="set-inp inp-v2" data-field="v2" value="${escapeHtml(formatNumInputVal(s.v2))}" aria-label="${escapeHtml(cols[3])}" />`;
 
         return `
           <div class="set-row${s.done ? ' row-done' : ''}" data-set-idx="${setIdx}">
@@ -5698,7 +5782,7 @@ function mountWorkoutApp(doc = globalThis.document, deps = {}) {
               <li class="plan-ex-row${linked ? ' is-superset' : ''}">
                 <span class="plan-ex-main">
                   <span class="plan-ex-name">${linked ? '🔗 ' : ''}${escapeHtml(item.name)}</span>
-                  <span class="stat-label">${sets}세트 · 휴식 ${escapeHtml(formatTime(Number(item.restSec) || 0))}</span>
+                  <span class="stat-label">${sets}세트 · 휴식 ${escapeHtml(formatSpeedTime(item.restSec))}</span>
                 </span>
                 <button type="button" class="btn-chip-action" data-modal-action="plan-ex-edit" data-ex-idx="${i}" aria-label="수정">✏️</button>
                 <button type="button" class="btn-chip-action btn-move" data-modal-action="plan-ex-move" data-dir="-1" data-ex-idx="${i}" aria-label="위로"${canMoveExerciseBlock(ex, i, -1) ? '' : ' disabled'}>▲</button>
@@ -5758,7 +5842,7 @@ function mountWorkoutApp(doc = globalThis.document, deps = {}) {
         <label class="field-label" for="plan-add-type">입력 타입</label>
         <select id="plan-add-type" class="field-select">${buildTypeOptionsHtml('weight_reps')}</select>
         <label class="field-label" for="plan-add-rest">휴식 시간 (분:초)</label>
-        <input id="plan-add-rest" type="text" inputmode="numeric" class="field-input" value="1:00" />
+        <input id="plan-add-rest" type="text" inputmode="numeric" class="field-input inp-time" value="1:00" />
         <label class="field-label" for="plan-add-sets">기본 세트 수</label>
         <input id="plan-add-sets" type="number" min="1" max="20" step="1" inputmode="numeric" class="field-input" value="3" />
         <button type="button" class="btn-primary" data-modal-action="plan-ex-add">추가</button>
@@ -5806,7 +5890,7 @@ function mountWorkoutApp(doc = globalThis.document, deps = {}) {
           <div class="he-set-row">
             <button type="button" class="set-num-btn${isWarmupSet(st) ? ' is-warmup' : ''}" data-modal-action="plan-ex-set-warmup" data-set-idx="${idx}">${escapeHtml(label)}</button>
             ${v1Html}
-            <input type="${v2Type}" step="any" class="field-input he-num" data-pe-v2="${idx}" value="${escapeHtml(formatEditInputVal(ex.type, 'v2', st.v2))}" aria-label="${v2Unit}" />
+            <input type="${v2Type}" step="any"${v2Type === 'text' ? ' inputmode="numeric"' : ''} class="field-input he-num${v2Type === 'text' ? ' inp-time' : ''}" data-pe-v2="${idx}" value="${escapeHtml(formatEditInputVal(ex.type, 'v2', st.v2))}" aria-label="${v2Unit}" />
             <button type="button" class="btn-icon-sm" data-modal-action="plan-ex-set-del" data-set-idx="${idx}" aria-label="세트 삭제"${sets.length <= 1 ? ' disabled' : ''}>✕</button>
           </div>`;
       })
@@ -5827,7 +5911,7 @@ function mountWorkoutApp(doc = globalThis.document, deps = {}) {
       <label class="field-label" for="pe-type">입력 타입</label>
       <select id="pe-type" class="field-select">${buildTypeOptionsHtml(ex.type)}</select>
       <label class="field-label" for="pe-rest">휴식 시간 (분:초)</label>
-      <input id="pe-rest" type="text" inputmode="numeric" class="field-input" value="${escapeHtml(formatTime(Number(ex.restSec) || 0))}" />
+      <input id="pe-rest" type="text" inputmode="numeric" class="field-input inp-time" value="${escapeHtml(formatSpeedTime(ex.restSec))}" />
       <div class="field-label">기본 세트 (${hasV1 ? `${v1Unit} / ${v2Unit}` : v2Unit})</div>
       <div class="pe-sets-list">${rowsHtml}</div>
       <div class="btn-row">
@@ -5950,7 +6034,7 @@ function mountWorkoutApp(doc = globalThis.document, deps = {}) {
       }
       const restSec = parseRestInput(doc.getElementById('pe-rest')?.value ?? '');
       if (restSec === null) {
-        showToast('휴식 시간은 분:초(예: 1:30) 또는 초(예: 90)로 입력하세요.');
+        showToast('휴식 시간은 숫자로 입력하세요. 예: 130 → 1:30');
         return true;
       }
       withPlanChange(() =>
@@ -5988,7 +6072,7 @@ function mountWorkoutApp(doc = globalThis.document, deps = {}) {
       }
       const restSec = parseRestInput(doc.getElementById('plan-add-rest')?.value ?? '');
       if (restSec === null) {
-        showToast('휴식 시간은 분:초(예: 1:30) 또는 초(예: 90)로 입력하세요.');
+        showToast('휴식 시간은 숫자로 입력하세요. 예: 130 → 1:30');
         return true;
       }
       const newEx = buildCustomExercise({
@@ -6474,7 +6558,7 @@ function mountWorkoutApp(doc = globalThis.document, deps = {}) {
           <select id="add-ex-type" class="field-select">${buildTypeOptionsHtml('weight_reps')}</select>
 
           <label class="field-label" for="add-ex-rest">휴식 시간 (분:초)</label>
-          <input id="add-ex-rest" type="text" inputmode="numeric" class="field-input" value="1:00" />
+          <input id="add-ex-rest" type="text" inputmode="numeric" class="field-input inp-time" value="1:00" />
 
           <label class="field-label" for="add-ex-sets">기본 세트 수</label>
           <input id="add-ex-sets" type="number" min="1" max="20" step="1" inputmode="numeric" class="field-input" value="3" />
@@ -6511,7 +6595,7 @@ function mountWorkoutApp(doc = globalThis.document, deps = {}) {
         <div class="chip-row rest-quick-row">${quickHtml}</div>
         <form id="rest-form">
           <label class="field-label" for="rest-custom">직접 입력 (분:초)</label>
-          <input id="rest-custom" type="text" inputmode="numeric" class="field-input" placeholder="예: 1:45" value="${escapeHtml(formatSpeedTime(cur))}" />
+          <input id="rest-custom" type="text" inputmode="numeric" class="field-input inp-time" placeholder="예: 1:45" value="${escapeHtml(formatSpeedTime(cur))}" />
           <div class="btn-row">
             <button type="button" class="btn-secondary" data-modal-action="close">취소</button>
             <button type="submit" class="btn-primary">적용</button>
@@ -6543,7 +6627,7 @@ function mountWorkoutApp(doc = globalThis.document, deps = {}) {
           <h3 class="modal-title">🔄 오늘만 종목 교체</h3>
           <button type="button" class="btn-modal-close" data-modal-action="close" aria-label="닫기">✕</button>
         </div>
-        <p class="helper-note">원래 종목: <strong>${escapeHtml(ex.name)}</strong> (휴식 ${escapeHtml(formatTime(ex.restSec))} 유지)</p>
+        <p class="helper-note">원래 종목: <strong>${escapeHtml(ex.name)}</strong> (휴식 ${escapeHtml(formatSpeedTime(ex.restSec))} 유지)</p>
         <form id="sub-form">
           ${buildKnownExerciseSelectHtml('sub-name', knownExercises().filter((k) => k.name !== ex.name))}
           <label class="field-label" for="sub-name">대체 운동 이름</label>
@@ -6552,8 +6636,8 @@ function mountWorkoutApp(doc = globalThis.document, deps = {}) {
           <label class="field-label" for="sub-type">기록 방식</label>
           <select id="sub-type" class="field-select">
             <option value="weight_reps"${ex.type === 'weight_reps' ? ' selected' : ''}>무게 × 횟수 (KG / 회)</option>
-            <option value="weight_time"${ex.type === 'weight_time' ? ' selected' : ''}>무게 × 시간 (KG / 초)</option>
-            <option value="time_only"${ex.type === 'time_only' ? ' selected' : ''}>시간만 (초)</option>
+            <option value="weight_time"${ex.type === 'weight_time' ? ' selected' : ''}>무게 × 시간 (KG / 분:초)</option>
+            <option value="time_only"${ex.type === 'time_only' ? ' selected' : ''}>시간만 (분:초)</option>
             <option value="speed_time"${ex.type === 'speed_time' ? ' selected' : ''}>속도 × 시간 (KM/H / 분:초)</option>
           </select>
 
@@ -6562,8 +6646,8 @@ function mountWorkoutApp(doc = globalThis.document, deps = {}) {
             <input id="sub-v1" type="number" step="any" min="0" inputmode="decimal" class="field-input" value="${escapeHtml(formatNumInputVal(firstSet.v1))}" />
           </div>
 
-          <label class="field-label" id="sub-v2-label" for="sub-v2">${ex.type === 'weight_reps' ? '기본 횟수' : ex.type === 'speed_time' ? '기본 시간 (분:초 또는 초)' : '기본 시간 (초)'}</label>
-          <input id="sub-v2" type="text" class="field-input" value="${escapeHtml(ex.type === 'speed_time' ? formatSpeedTime(firstSet.v2) : formatNumInputVal(firstSet.v2))}" />
+          <label class="field-label" id="sub-v2-label" for="sub-v2">${ex.type === 'weight_reps' ? '기본 횟수' : '기본 시간 (분:초)'}</label>
+          <input id="sub-v2" type="text" inputmode="numeric" class="field-input${ex.type !== 'weight_reps' ? ' inp-time' : ''}" value="${escapeHtml(ex.type !== 'weight_reps' ? formatSpeedTime(firstSet.v2) : formatNumInputVal(firstSet.v2))}" />
 
           <div class="btn-row">
             <button type="button" class="btn-secondary" data-modal-action="close">취소</button>
@@ -7087,7 +7171,7 @@ function mountWorkoutApp(doc = globalThis.document, deps = {}) {
   function formatEditInputVal(type, field, val) {
     const n = Number(val) || 0;
     if ((type === 'speed_time' && field === 'v2') || (type === 'time_only' && field === 'v2') || (type === 'weight_time' && field === 'v2')) {
-      return n > 0 ? formatTime(n) : '0:00';
+      return formatSpeedTime(n);
     }
     return String(n);
   }
@@ -7144,7 +7228,7 @@ function mountWorkoutApp(doc = globalThis.document, deps = {}) {
               <div class="he-set-row">
                 <button type="button" class="set-num-btn${isWarmupSet(st) ? ' is-warmup' : ''}" data-modal-action="he-toggle-warmup" data-ex-idx="${exIdx}" data-set-idx="${setIdx}">${escapeHtml(label)}</button>
                 ${v1Html}
-                <input type="${v2Type}" step="any" class="field-input he-num" data-he-v2="${exIdx}-${setIdx}" value="${escapeHtml(formatEditInputVal(ex.type, 'v2', st.v2))}" aria-label="${v2Unit}" />
+                <input type="${v2Type}" step="any"${v2Type === 'text' ? ' inputmode="numeric"' : ''} class="field-input he-num${v2Type === 'text' ? ' inp-time' : ''}" data-he-v2="${exIdx}-${setIdx}" value="${escapeHtml(formatEditInputVal(ex.type, 'v2', st.v2))}" aria-label="${v2Unit}" />
                 <button type="button" class="btn-icon-sm" data-modal-action="he-del-set" data-ex-idx="${exIdx}" data-set-idx="${setIdx}" aria-label="세트 삭제">✕</button>
               </div>`;
           })
@@ -7703,7 +7787,7 @@ function mountWorkoutApp(doc = globalThis.document, deps = {}) {
         s.v2 = prev.v2 ?? 0;
         const v2Inp = row.querySelector('.inp-v2');
         if (v2Inp) {
-          v2Inp.value = ex.type === 'speed_time' ? formatSpeedTime(s.v2) : formatNumInputVal(s.v2);
+          v2Inp.value = ex.type !== 'weight_reps' ? formatSpeedTime(s.v2) : formatNumInputVal(s.v2);
         }
         store.saveDraft(draft);
         updateWorkoutHeaderStats();
@@ -7754,7 +7838,7 @@ function mountWorkoutApp(doc = globalThis.document, deps = {}) {
         const parsed = parseTimeInput(e.target.value);
         if (parsed === null) {
           e.target.value = formatSpeedTime(s.v2);
-          showToast('시간은 분:초(예: 1:30) 또는 초(예: 90) 형식으로 입력하세요.');
+          showToast('시간은 숫자로 입력하세요. 예: 130 → 1:30');
           return;
         }
         s.v2 = parsed;
@@ -7779,8 +7863,32 @@ function mountWorkoutApp(doc = globalThis.document, deps = {}) {
     });
   }
 
+  // Every time field (.inp-time): the number keypad has no colon, so it is added while typing.
+  for (const root of [els.workoutExercises, els.modalBackdrop]) {
+    if (!root) continue;
+    root.addEventListener('focusin', (e) => {
+      if (e.target.matches('.inp-time')) e.target.select();
+    });
+    root.addEventListener('input', (e) => {
+      const inp = e.target;
+      if (!inp.matches('.inp-time') || e.isComposing) return;
+      const next = formatTimeTyping(inp.value);
+      if (next === inp.value) return;
+      const digitsAfter = inp.value.slice(inp.selectionEnd ?? inp.value.length).replace(/\D/g, '').length;
+      inp.value = next;
+      let pos = next.length;
+      for (let left = digitsAfter; left > 0 && pos > 0; pos--) if (next[pos - 1] !== ':') left -= 1;
+      inp.setSelectionRange(pos, pos);
+    });
+  }
+
   // Modal Delegation
   if (els.modalBackdrop) {
+    els.modalBackdrop.addEventListener('change', (e) => {
+      if (!e.target.matches('.inp-time')) return;
+      const parsed = parseTimeInput(e.target.value);
+      if (parsed !== null) e.target.value = formatSpeedTime(parsed);
+    });
     els.modalBackdrop.addEventListener('click', (e) => {
       if (e.target === els.modalBackdrop) {
         commitPlanNameField();
@@ -7929,7 +8037,7 @@ function mountWorkoutApp(doc = globalThis.document, deps = {}) {
         const v1 = doc.getElementById('sub-v1');
         const v2 = doc.getElementById('sub-v2');
         if (v1) v1.value = formatNumInputVal(k.v1);
-        if (v2) v2.value = k.type === 'speed_time' ? formatSpeedTime(k.v2) : formatNumInputVal(k.v2);
+        if (v2) v2.value = k.type !== 'weight_reps' ? formatSpeedTime(k.v2) : formatNumInputVal(k.v2);
       }
     }
 
@@ -7942,11 +8050,15 @@ function mountWorkoutApp(doc = globalThis.document, deps = {}) {
         if (v1Label) v1Label.textContent = type === 'speed_time' ? '기본 속도 (KM/H)' : '기본 무게 (KG)';
         if (v2Label) {
           v2Label.textContent =
-            type === 'weight_reps'
-              ? '기본 횟수'
-              : type === 'speed_time'
-                ? '기본 시간 (분:초 또는 초)'
-                : '기본 시간 (초)';
+            type === 'weight_reps' ? '기본 횟수' : '기본 시간 (분:초)';
+        }
+        const v2 = doc.getElementById('sub-v2');
+        const isTime = type !== 'weight_reps';
+        if (v2 && v2.classList.contains('inp-time') !== isTime) {
+          // Reps and seconds are different things: keep the number, only change how it is written.
+          const n = isTime ? Math.max(0, Number(v2.value) || 0) : parseTimeInput(v2.value) || 0;
+          v2.classList.toggle('inp-time', isTime);
+          v2.value = isTime ? formatSpeedTime(n) : formatNumInputVal(n);
         }
       }
     }
@@ -7956,7 +8068,7 @@ function mountWorkoutApp(doc = globalThis.document, deps = {}) {
         e.preventDefault();
         const sec = parseRestInput(doc.getElementById('rest-custom')?.value ?? '');
         if (sec === null) {
-          showToast('휴식 시간은 분:초(예: 1:45) 또는 초(예: 90)로 입력하세요.');
+          showToast('휴식 시간은 숫자로 입력하세요. 예: 130 → 1:30');
           return;
         }
         applyRestSec(modalState.exIdx, sec);
@@ -7972,7 +8084,7 @@ function mountWorkoutApp(doc = globalThis.document, deps = {}) {
         }
         const restSec = parseRestInput(doc.getElementById('add-ex-rest')?.value ?? '');
         if (restSec === null) {
-          showToast('휴식 시간은 분:초(예: 1:30) 또는 초(예: 90)로 입력하세요.');
+          showToast('휴식 시간은 숫자로 입력하세요. 예: 130 → 1:30');
           return;
         }
         const scopeEl = doc.querySelector('input[name="add-ex-scope"]:checked');
@@ -8016,10 +8128,10 @@ function mountWorkoutApp(doc = globalThis.document, deps = {}) {
       const type = typeSel?.value || 'weight_reps';
       const v1 = type === 'time_only' ? 0 : Math.max(0, Number(v1Inp?.value) || 0);
       let v2 = 0;
-      if (type === 'speed_time') {
+      if (type !== 'weight_reps') {
         const parsed = parseTimeInput(v2Inp?.value);
         if (parsed === null) {
-          showToast('시간을 분:초(예: 1:30) 또는 초(예: 60)로 입력하세요.');
+          showToast('시간을 숫자로 입력하세요. 예: 130 → 1:30');
           return;
         }
         v2 = parsed;
@@ -8320,6 +8432,17 @@ function mountWorkoutApp(doc = globalThis.document, deps = {}) {
   renderStretchTab();
   renderSettingsTab();
   switchTab('workout');
+
+  // The phone may have closed the page during a rest: pick it up again (old leftovers are dropped).
+  const savedRest = store.getRest();
+  if (savedRest) {
+    if (Date.now() - savedRest.endAt < 10 * 60 * 1000) restTimer.resume(savedRest);
+    else store.saveRest(null);
+  }
+  // Sound needs a tap after a reload, so the first one during a rest turns it back on.
+  doc.addEventListener('pointerdown', () => {
+    if (restTimer.getState().running) audio.ensure();
+  });
 
   return {
     destroy: () => {
